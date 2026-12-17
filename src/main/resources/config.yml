@@ -1,0 +1,11 @@
+clear-interval-seconds: 120
+detect:
+  window-seconds: 5
+  min-active-repeaters: 40      # magkakaibang repeater na gumagana sa isang chunk
+  min-pulses: 600               # repeater updates sa loob ng window
+  windows-in-a-row: 3
+  min-mspt: 40.0                # aaksyon lang kung nagla-lag talaga ang server
+  culprit-min-placed: 30
+  culprit-min-share: 0.7
+auto-ban: true
+ban-hours: 1
