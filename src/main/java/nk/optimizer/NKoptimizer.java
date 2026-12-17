@@ -1,7 +1,8 @@
 package nk.optimizer;
 
 import net.kyori.adventure.text.Component;
-import net.kyori.adventure.text.format.NamedTextColor;
+import net.kyori.adventure.text.minimessage.MiniMessage;
+import net.kyori.adventure.title.Title;
 import org.bukkit.*;
 import org.bukkit.block.Block;
 import org.bukkit.command.*;
@@ -11,6 +12,7 @@ import org.bukkit.event.*;
 import org.bukkit.event.block.*;
 import org.bukkit.event.entity.PlayerDeathEvent;
 import org.bukkit.event.player.*;
+import org.bukkit.persistence.PersistentDataType;
 import org.bukkit.plugin.java.JavaPlugin;
 
 import java.io.File;
@@ -19,30 +21,32 @@ import java.time.Duration;
 import java.util.*;
 
 public class NKoptimizer extends JavaPlugin implements Listener {
-    private static class Activity { final Set<String> repeaters = new HashSet<>(); int pulses; }
-    private record Death(Location at, long time) {}
+    private static class Activity { final Set<String> parts = new HashSet<>(); int pulses; }
+    private static final String PREFIX = "<bold><gradient:#ff4fa3:#ffc04d>NKoptimizer</gradient></bold> <dark_gray>»</dark_gray> ";
 
     private final Map<String, UUID> placed = new HashMap<>();
     private final Map<String, Activity> activity = new HashMap<>();
     private final Map<String, Integer> streak = new HashMap<>();
     private final Set<String> frozenChunks = new HashSet<>();
     private final Set<UUID> frozenPlayers = new HashSet<>();
-    private final List<Death> deaths = new ArrayList<>();
+    private String lastStats = "No redstone activity.";
+    private NamespacedKey deathKey;
     private File dataFile;
     private int countdown;
 
     @Override
     public void onEnable() {
         saveDefaultConfig();
+        deathKey = new NamespacedKey(this, "death_drop");
         dataFile = new File(getDataFolder(), "placed.yml");
         YamlConfiguration y = YamlConfiguration.loadConfiguration(dataFile);
         for (String k : y.getKeys(false)) placed.put(k, UUID.fromString(y.getString(k)));
         getServer().getPluginManager().registerEvents(this, this);
         countdown = interval();
         getServer().getScheduler().runTaskTimer(this, this::tickClear, 20, 20);
-        long window = getConfig().getInt("detect.window-seconds") * 20L;
-        getServer().getScheduler().runTaskTimer(this, this::checkLag, window, window);
+        getServer().getScheduler().runTaskTimer(this, this::checkLag, 100, 100);
         getServer().getScheduler().runTaskTimer(this, this::save, 6000, 6000);
+        getLogger().info("NKoptimizer v2 enabled");
     }
 
     @Override
@@ -51,55 +55,73 @@ public class NKoptimizer extends JavaPlugin implements Listener {
     private void save() {
         YamlConfiguration y = new YamlConfiguration();
         placed.forEach((k, v) -> y.set(k, v.toString()));
-        try { y.save(dataFile); } catch (IOException e) { getLogger().warning("Di ma-save: " + e.getMessage()); }
+        try { y.save(dataFile); } catch (IOException e) { getLogger().warning(e.getMessage()); }
     }
 
-    private int interval() { return Math.max(15, getConfig().getInt("clear-interval-seconds")); }
-
+    private int interval() { return Math.max(15, getConfig().getInt("clear-interval-seconds", 120)); }
     private static String key(Block b) { return b.getWorld().getName() + ";" + b.getX() + ";" + b.getY() + ";" + b.getZ(); }
     private static String chunk(Block b) { return b.getWorld().getName() + ";" + (b.getX() >> 4) + ";" + (b.getZ() >> 4); }
-
-    private void say(String msg, NamedTextColor color) {
-        getServer().broadcast(Component.text("[NKoptimizer] " + msg, color));
-    }
+    private static Component mm(String s) { return MiniMessage.miniMessage().deserialize(s); }
+    private void say(String s) { getServer().broadcast(mm(PREFIX + s)); }
 
     // ---- Clear drops ----
     private void tickClear() {
         countdown--;
-        if (countdown > 0 && countdown <= 10) say("Clear drops in " + countdown + "...", NamedTextColor.YELLOW);
+        if (countdown > 0 && countdown <= 10) {
+            String color = countdown <= 3 ? "red" : "yellow";
+            say("<bold><" + color + ">Clearing drops in <white>" + countdown + "</white>...");
+            for (Player p : getServer().getOnlinePlayers())
+                p.playSound(p.getLocation(), Sound.BLOCK_NOTE_BLOCK_PLING, 0.6f, 1f);
+        }
         if (countdown <= 0) { clearDrops(); countdown = interval(); }
     }
 
     private void clearDrops() {
-        long now = System.currentTimeMillis();
-        deaths.removeIf(d -> now - d.time() > 300_000);
         int count = 0;
         for (World w : getServer().getWorlds()) {
             for (Item item : w.getEntitiesByClass(Item.class)) {
-                // ligtas: bagong tapon, may custom name, at gamit ng namatay
-                if (item.getTicksLived() < 600 || item.getItemStack().getItemMeta().hasDisplayName()) continue;
-                Location l = item.getLocation();
-                if (deaths.stream().anyMatch(d -> d.at().getWorld().equals(w) && d.at().distanceSquared(l) < 100)) continue;
+                if (item.getPersistentDataContainer().has(deathKey)) continue;
                 item.remove();
                 count++;
             }
         }
-        say("Na-clear ang " + count + " drops.", NamedTextColor.GREEN);
+        say("<bold><green>Cleared <white>" + count + "</white> dropped items!");
     }
 
-    @EventHandler
+    @EventHandler(ignoreCancelled = true)
     public void onDeath(PlayerDeathEvent e) {
-        deaths.add(new Death(e.getEntity().getLocation(), System.currentTimeMillis()));
+        Location l = e.getEntity().getLocation();
+        getServer().getScheduler().runTaskLater(this, () -> {
+            for (Entity en : l.getWorld().getNearbyEntities(l, 4, 4, 4))
+                if (en instanceof Item && en.getTicksLived() <= 3)
+                    en.getPersistentDataContainer().set(deathKey, PersistentDataType.BYTE, (byte) 1);
+        }, 1);
     }
 
-    // ---- Redstone tracking ----
-    private static boolean tracked(Material m) {
-        return m == Material.REPEATER || m == Material.COMPARATOR || m == Material.OBSERVER;
-    }
+    // ---- Redstone ----
+    private static boolean diode(Material m) { return m == Material.REPEATER || m == Material.COMPARATOR; }
 
-    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
     public void onPlace(BlockPlaceEvent e) {
-        if (tracked(e.getBlock().getType())) placed.put(key(e.getBlock()), e.getPlayer().getUniqueId());
+        Block b = e.getBlock();
+        Player p = e.getPlayer();
+        if (frozen(p)) { e.setCancelled(true); return; }
+        if (!diode(b.getType())) return;
+        if (!p.hasPermission("nkoptimizer.bypass")) {
+            long mine = placed.entrySet().stream().filter(en -> {
+                if (!en.getValue().equals(p.getUniqueId())) return false;
+                String[] s = en.getKey().split(";");
+                int x = Integer.parseInt(s[1]), y = Integer.parseInt(s[2]), z = Integer.parseInt(s[3]);
+                return s[0].equals(b.getWorld().getName()) && x >> 4 == b.getX() >> 4 && z >> 4 == b.getZ() >> 4
+                        && diode(b.getWorld().getBlockAt(x, y, z).getType());
+            }).count();
+            if (mine >= getConfig().getInt("lag.max-per-chunk", 80)) {
+                e.setCancelled(true);
+                p.sendMessage(mm(PREFIX + "<bold><red>Repeater/comparator limit reached in this chunk!"));
+                return;
+            }
+        }
+        placed.put(key(b), p.getUniqueId());
     }
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
@@ -110,28 +132,32 @@ public class NKoptimizer extends JavaPlugin implements Listener {
         Block b = e.getBlock();
         String c = chunk(b);
         if (frozenChunks.contains(c)) { e.setNewCurrent(e.getOldCurrent()); return; }
-        if (b.getType() != Material.REPEATER) return;
+        if (!diode(b.getType())) return;
         Activity a = activity.computeIfAbsent(c, k -> new Activity());
-        a.repeaters.add(key(b));
+        a.parts.add(key(b));
         a.pulses++;
     }
 
     @EventHandler(ignoreCancelled = true)
     public void onPhysics(BlockPhysicsEvent e) {
         Material m = e.getBlock().getType();
-        if ((tracked(m) || m == Material.REDSTONE_WIRE) && frozenChunks.contains(chunk(e.getBlock()))) e.setCancelled(true);
+        if ((diode(m) || m == Material.REDSTONE_WIRE || m == Material.OBSERVER)
+                && frozenChunks.contains(chunk(e.getBlock()))) e.setCancelled(true);
     }
 
     private void checkLag() {
-        boolean lagging = getServer().getAverageTickTime() >= getConfig().getDouble("detect.min-mspt");
         Set<String> hot = new HashSet<>();
+        StringBuilder stats = new StringBuilder();
         activity.forEach((c, a) -> {
-            if (lagging && a.repeaters.size() >= getConfig().getInt("detect.min-active-repeaters")
-                    && a.pulses >= getConfig().getInt("detect.min-pulses")) hot.add(c);
+            stats.append(c.replace(';', ' ')).append(": parts=").append(a.parts.size())
+                    .append(" pulses=").append(a.pulses).append('\n');
+            if (a.parts.size() >= getConfig().getInt("lag.min-parts", 30)
+                    && a.pulses >= getConfig().getInt("lag.min-pulses", 100)) hot.add(c);
         });
+        if (!activity.isEmpty()) lastStats = stats.toString();
         streak.keySet().retainAll(hot);
         for (String c : hot) {
-            if (streak.merge(c, 1, Integer::sum) >= getConfig().getInt("detect.windows-in-a-row")) {
+            if (streak.merge(c, 1, Integer::sum) >= 2) {
                 punish(c, activity.get(c));
                 streak.remove(c);
             }
@@ -142,61 +168,48 @@ public class NKoptimizer extends JavaPlugin implements Listener {
     private void punish(String c, Activity a) {
         frozenChunks.add(c);
         Map<UUID, Integer> owners = new HashMap<>();
-        for (String k : a.repeaters) {
+        for (String k : a.parts) {
             UUID id = placed.get(k);
             if (id != null) owners.merge(id, 1, Integer::sum);
         }
         var top = owners.entrySet().stream().max(Map.Entry.comparingByValue()).orElse(null);
-        String where = c.replace(';', ' ') + " (chunk)";
-        getLogger().warning("Lag machine na-freeze sa " + where);
-        // Ang naglagay lang ang paparusahan, hindi ang mga nakatayo sa malapit
-        if (top == null || top.getValue() < getConfig().getInt("detect.culprit-min-placed")
-                || top.getValue() < a.repeaters.size() * getConfig().getDouble("detect.culprit-min-share")) {
-            Bukkit.broadcast(Component.text("[NKoptimizer] Na-freeze ang redstone sa " + where + ", paki-check."), "nkoptimizer.admin");
-            return;
-        }
+        say("<bold><aqua>Lag machine frozen!</aqua></bold> <gray>(chunk " + c.replace(';', ' ') + ")");
+        // Only the builder is punished, never bystanders
+        if (top == null || top.getValue() < a.parts.size() * 0.7) return;
         OfflinePlayer p = Bukkit.getOfflinePlayer(top.getKey());
         Player online = p.getPlayer();
         if (online != null && online.hasPermission("nkoptimizer.bypass")) return;
         frozenPlayers.add(p.getUniqueId());
-        say("Bobo detected trying to lag the server: " + p.getName(), NamedTextColor.RED);
-        if (!getConfig().getBoolean("auto-ban")) return;
+        say("<bold><dark_red>⚠ Bobo detected trying to lag the server: <yellow>" + p.getName());
+        if (online != null) online.showTitle(Title.title(mm("<bold><aqua>YOU ARE FROZEN"), mm("<red>Lag machine detected")));
         getServer().getScheduler().runTaskLater(this, () -> {
-            if (!frozenPlayers.remove(p.getUniqueId())) return; // in-unfreeze ng admin
-            String reason = "Bobo detected trying to lag the server";
-            p.ban(reason, Duration.ofHours(getConfig().getInt("ban-hours")), "NKoptimizer");
+            if (!frozenPlayers.remove(p.getUniqueId())) return;
+            p.ban("Bobo detected trying to lag the server", Duration.ofHours(1), "NKoptimizer");
             Player now = p.getPlayer();
-            if (now != null) now.kick(Component.text(reason, NamedTextColor.RED));
+            if (now != null) now.kick(mm("<bold><red>Bobo detected trying to lag the server</red></bold>\n<gray>Banned for 1 hour"));
         }, 100);
     }
 
-    // ---- Player freeze ----
+    // ---- Freeze ----
     private boolean frozen(Player p) { return frozenPlayers.contains(p.getUniqueId()); }
 
     @EventHandler public void onMove(PlayerMoveEvent e) { if (frozen(e.getPlayer()) && e.hasChangedPosition()) e.setCancelled(true); }
     @EventHandler public void onInteract(PlayerInteractEvent e) { if (frozen(e.getPlayer())) e.setCancelled(true); }
-    @EventHandler public void onFrozenPlace(BlockPlaceEvent e) { if (frozen(e.getPlayer())) e.setCancelled(true); }
     @EventHandler public void onFrozenBreak(BlockBreakEvent e) { if (frozen(e.getPlayer())) e.setCancelled(true); }
 
     // ---- Commands ----
     @Override
     public boolean onCommand(CommandSender s, Command cmd, String label, String[] args) {
-        if (args.length == 0) return false;
-        switch (args[0].toLowerCase()) {
+        String sub = args.length == 0 ? "" : args[0].toLowerCase();
+        switch (sub) {
             case "clear" -> clearDrops();
             case "unfreeze" -> {
                 frozenChunks.clear(); frozenPlayers.clear(); streak.clear();
-                s.sendMessage("Na-unfreeze na lahat.");
+                s.sendMessage(mm(PREFIX + "<bold><green>Everything unfrozen."));
             }
-            case "lag" -> {
-                s.sendMessage("MSPT: " + String.format("%.1f", getServer().getAverageTickTime()));
-                getServer().getWorlds().stream().flatMap(w -> Arrays.stream(w.getLoadedChunks()))
-                        .sorted(Comparator.comparingInt((Chunk ch) -> ch.getEntities().length).reversed())
-                        .limit(5).forEach(ch -> s.sendMessage(ch.getWorld().getName() + " x=" + (ch.getX() << 4)
-                                + " z=" + (ch.getZ() << 4) + " entities=" + ch.getEntities().length));
-            }
-            default -> { return false; }
+            case "check" -> s.sendMessage(mm(PREFIX + "<yellow>v2 | last redstone activity:\n<white>" + lastStats));
+            default -> s.sendMessage(mm(PREFIX + "<yellow>/nkopt clear | check | unfreeze"));
         }
         return true;
     }
-              }
+}
