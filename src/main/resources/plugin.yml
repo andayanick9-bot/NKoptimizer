@@ -1,0 +1,12 @@
+name: NKoptimizer
+version: 1.0.0
+main: nk.optimizer.NKoptimizer
+api-version: '26.3'
+commands:
+  nkopt:
+    description: NKoptimizer admin
+    usage: /nkopt <clear|lag|unfreeze>
+    permission: nkoptimizer.admin
+permissions:
+  nkoptimizer.admin: {default: op}
+  nkoptimizer.bypass: {default: op}
